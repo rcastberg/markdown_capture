@@ -209,6 +209,21 @@ class SettingsRepository(private val context: Context) {
         }
     }
 
+    /** Swaps [oldId]'s history entry for [record], keeping its position in the list. */
+    suspend fun replaceRecord(oldId: String, record: CaptureRecord) {
+        context.dataStore.edit { prefs ->
+            val existing = runCatching {
+                val arr = JSONArray(prefs[Keys.HISTORY] ?: "[]")
+                (0 until arr.length()).map { CaptureRecord.fromJson(arr.getJSONObject(it)) }
+            }.getOrDefault(emptyList())
+            val updated = if (existing.any { it.id == oldId }) existing.map { if (it.id == oldId) record else it }
+                          else listOf(record) + existing
+            val arr = JSONArray()
+            updated.take(20).forEach { arr.put(JSONObject(it.toJson())) }
+            prefs[Keys.HISTORY] = arr.toString()
+        }
+    }
+
     suspend fun addRecord(record: CaptureRecord) {
         context.dataStore.edit { prefs ->
             val existing = runCatching {

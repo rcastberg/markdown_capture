@@ -10,7 +10,10 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.unit.dp
@@ -28,7 +31,7 @@ import java.time.format.DateTimeFormatter
 fun CaptureDetailScreen(
     record: CaptureRecord,
     tabNames: List<String>,
-    onResubmit: (tabIndex: Int) -> Unit,
+    onResubmit: (tabIndex: Int, replace: Boolean) -> Unit,
     onClose: () -> Unit
 ) {
     BackHandler { onClose() }
@@ -36,6 +39,7 @@ fun CaptureDetailScreen(
     val context = LocalContext.current
     val scope   = rememberCoroutineScope()
     var showResubmitSheet by remember { mutableStateOf(false) }
+    var replaceOriginal   by remember { mutableStateOf(false) }
     var showOverflow      by remember { mutableStateOf(false) }
     var renderedView      by remember { mutableStateOf(true) }
 
@@ -140,7 +144,7 @@ fun CaptureDetailScreen(
                     onClick  = { showResubmitSheet = true },
                     modifier = Modifier.fillMaxWidth()
                 ) {
-                    Text("Resubmit with different mode")
+                    Text("Resubmit…")
                 }
             }
             Spacer(Modifier.height(32.dp))
@@ -161,14 +165,33 @@ fun CaptureDetailScreen(
             ) {
                 Text("Resubmit with", style = MaterialTheme.typography.titleMedium)
                 Text(
-                    "The original image will be re-analysed using the selected mode",
+                    "The original image will be re-analysed using the selected mode, " +
+                        "with the same context and location",
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.onSurfaceVariant
                 )
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .toggleable(value = replaceOriginal, role = Role.Switch) { replaceOriginal = it }
+                        .padding(vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(Modifier.weight(1f)) {
+                        Text("Replace original note", style = MaterialTheme.typography.bodyLarge)
+                        Text(
+                            if (replaceOriginal) "The old note is deleted once the new one is saved; kept if analysis fails"
+                            else "A new note is saved alongside the original",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    Switch(checked = replaceOriginal, onCheckedChange = null)
+                }
                 Spacer(Modifier.height(4.dp))
                 tabNames.forEachIndexed { index, name ->
                     OutlinedButton(
-                        onClick  = { showResubmitSheet = false; onResubmit(index) },
+                        onClick  = { showResubmitSheet = false; onResubmit(index, replaceOriginal) },
                         modifier = Modifier.fillMaxWidth()
                     ) { Text(name) }
                 }

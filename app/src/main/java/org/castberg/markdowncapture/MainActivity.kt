@@ -84,7 +84,7 @@ class MainActivity : ComponentActivity() {
                     is MainViewModel.Screen.ViewCapture -> CaptureDetailScreen(
                         record     = screen.record,
                         tabNames   = settings.tabs.map { it.name },
-                        onResubmit = { tabIndex -> viewModel.resubmit(screen.record, tabIndex) },
+                        onResubmit = { tabIndex, replace -> viewModel.resubmit(screen.record, tabIndex, replace) },
                         onClose    = viewModel::navigateToCamera
                     )
                     is MainViewModel.Screen.Error -> ErrorScreen(

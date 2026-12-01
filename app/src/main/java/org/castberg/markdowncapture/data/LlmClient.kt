@@ -96,11 +96,21 @@ object LlmClient {
         return callApi(baseUrl, apiKey, body)
     }
 
-    /** Appends the user's typed context (from the capture's context dialog) to the user turn. */
+    /**
+     * Appends the user's typed context (from the capture's context dialog) to the user turn.
+     * The note's reader never sees this message, so the model must restate what it uses rather
+     * than point at it ("region as noted" once produced a dangling reference).
+     */
     private fun withUserContext(instruction: String, userContext: String): String =
         if (userContext.isBlank()) instruction
-        else "$instruction\n\nContext from the person who took the photo (treat it as accurate " +
-             "and use it to interpret the image and shape the note):\n${userContext.trim()}"
+        else "$instruction\n\n" +
+             "Context from the person who took the photo (treat it as accurate and use it to " +
+             "interpret the image and shape the note):\n" +
+             "<context>\n${userContext.trim()}\n</context>\n\n" +
+             "The note must stand on its own: whoever reads it later will NOT see this context. " +
+             "Write every fact you take from it (names, places, dates, regions, purpose, etc.) " +
+             "explicitly into the note. Never refer to it indirectly, e.g. \"as noted\", " +
+             "\"as mentioned\", \"the stated region\" or \"per the context\"."
 
     suspend fun analyzeImages(
         baseUrl: String,

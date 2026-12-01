@@ -46,6 +46,20 @@ import java.time.LocalDate
 import java.time.LocalTime
 import java.time.format.DateTimeFormatter
 
+/**
+ * Per-save knobs threaded from the capture entry points down to [MainViewModel.saveFiles].
+ * [beforeSave] runs after the LLM call and right before anything is written (resubmit-and-replace
+ * uses it to refuse a failed analysis and to move the original note aside).
+ */
+private class SaveOptions(
+    val userContext: String = "",
+    val datePrefix: String? = null,
+    val beforeSave: suspend (hasError: Boolean) -> Unit = {}
+)
+
+/** The original note and resources folder, renamed out of the way during a replace. */
+private class MovedNote(val baseName: String, val md: DocumentFile?, val resources: DocumentFile?)
+
 private data class LocationData(
     val latitude: Double,
     val longitude: Double,
@@ -234,7 +248,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val corrected = fixImageOrientation(bytes, s.imageQuality)
                 lastImageBytes = corrected
 
-                val (baseName, markdown, hasError) = processAndSaveSingleImage(corrected, activeTabIndex, s, location, userContext)
+                val (baseName, markdown, hasError) = processAndSaveSingleImage(corrected, activeTabIndex, s, location, SaveOptions(userContext))
 
                 settingsRepo.addRecord(CaptureRecord(
                     id        = System.currentTimeMillis().toString(),
@@ -279,7 +293,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val s = settings.value
                 val corrected = images.map { fixImageOrientation(it, s.imageQuality) }
 
-                val (baseName, markdown, hasError) = processAndSaveMultipleImages(corrected, activeTabIndex, s, location, userContext)
+                val (baseName, markdown, hasError) = processAndSaveMultipleImages(corrected, activeTabIndex, s, location, SaveOptions(userContext))
 
                 settingsRepo.addRecord(CaptureRecord(
                     id        = System.currentTimeMillis().toString(),
@@ -302,9 +316,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     // ── Resubmit ──────────────────────────────────────────────────────────────
 
-    fun resubmit(record: CaptureRecord, tabIndex: Int) {
+    /**
+     * Re-analyses a saved capture's images with another tab. With [replace], the new note takes
+     * the old one's place: the original is renamed aside just before the new files are written,
+     * deleted once they are, and restored if anything fails — a failed analysis never costs the
+     * user the note they had. The replacement keeps the original's date prefix.
+     */
+    fun resubmit(record: CaptureRecord, tabIndex: Int, replace: Boolean = false) {
         cancelInactivityTimer()
-        val location = getLastKnownLocation()
+        val currentLocation = getLastKnownLocation()
         backgroundJobCount++
         viewModelScope.launch {
             runCatching {
@@ -325,7 +345,11 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         .sortedBy { it.first }
                         .map { it.second }
                 if (imageFiles.isEmpty()) error("Image not found")
-                val userContext = withContext(Dispatchers.IO) { readStoredContext(folder, record.baseName) }
+                val frontmatter = withContext(Dispatchers.IO) { readFrontmatter(folder, record.baseName) }
+                val userContext = frontmatter["context"].orEmpty()
+                // Where the photo was taken, not where the phone is now; fall back to the
+                // current position only for notes saved without coordinates.
+                val location = storedLocation(frontmatter) ?: currentLocation
                 val images = withContext(Dispatchers.IO) {
                     imageFiles.map { file ->
                         context.contentResolver.openInputStream(file.uri)?.use { it.readBytes() }
@@ -338,24 +362,48 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 lastImageBytes = corrected.first()
 
                 val onProgress = { step: String -> screen = Screen.Processing(step) }
-                val (baseName, markdown, hasError) = if (corrected.size == 1) {
-                    processAndSaveSingleImage(corrected.first(), tabIndex, s, location, userContext, onProgress)
-                } else {
-                    processAndSaveMultipleImages(corrected, tabIndex, s, location, userContext, onProgress)
+                var moved: MovedNote? = null
+                val opts = SaveOptions(
+                    userContext = userContext,
+                    datePrefix  = if (replace) DATE_PREFIX.find(record.baseName)?.value else null,
+                    beforeSave  = { analysisFailed ->
+                        if (replace) {
+                            if (analysisFailed) error("Analysis failed; the original note was kept")
+                            moved = withContext(Dispatchers.IO) { moveAside(folder, record.baseName) }
+                        }
+                    }
+                )
+                val (baseName, markdown, hasError) = try {
+                    if (corrected.size == 1) {
+                        processAndSaveSingleImage(corrected.first(), tabIndex, s, location, opts, onProgress)
+                    } else {
+                        processAndSaveMultipleImages(corrected, tabIndex, s, location, opts, onProgress)
+                    }
+                } catch (e: Exception) {
+                    moved?.let { withContext(Dispatchers.IO) { restoreMoved(it) } }
+                    throw e
                 }
+                moved?.let { withContext(Dispatchers.IO) { deleteMoved(it) } }
 
-                settingsRepo.addRecord(CaptureRecord(
+                val newRecord = CaptureRecord(
                     id        = System.currentTimeMillis().toString(),
                     baseName  = baseName,
                     markdown  = markdown,
-                    timestamp = System.currentTimeMillis(),
+                    timestamp = if (replace) record.timestamp else System.currentTimeMillis(),
                     folderUri = s.outputFolderUri,
                     hasError  = hasError
-                ))
+                )
+                if (replace) settingsRepo.replaceRecord(record.id, newRecord)
+                else settingsRepo.addRecord(newRecord)
 
-                saveMessage = if (hasError) "Saved with errors: $baseName" else "Saved: $baseName"
-                screen = Screen.Camera
-                startInactivityTimer()
+                if (replace) {
+                    saveMessage = "Replaced: $baseName"
+                    screen = Screen.ViewCapture(newRecord)
+                } else {
+                    saveMessage = if (hasError) "Saved with errors: $baseName" else "Saved: $baseName"
+                    screen = Screen.Camera
+                    startInactivityTimer()
+                }
             }.onFailure { e ->
                 screen = Screen.Error(e.message ?: "Unknown error", lastImageBytes)
             }
@@ -370,15 +418,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         tabIndex: Int,
         s: AppSettings,
         location: LocationData?,
-        userContext: String,
+        opts: SaveOptions,
         onProgress: (String) -> Unit = {}
     ): Triple<String, String, Boolean> {
         val tab = tabAt(s, tabIndex)
 
         if (tab.noLlm) {
             val filename = LocalTime.now().format(DateTimeFormatter.ofPattern("HHmmss"))
+            opts.beforeSave(false)
             onProgress("Saving…")
-            val baseName = saveFiles(corrected, filename, "", s, location, userContext = userContext)
+            val baseName = saveFiles(corrected, filename, "", s, location, opts = opts)
             return Triple(baseName, "", false)
         }
 
@@ -397,7 +446,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 ocrImages = result.extractedImages
             } else {
                 val prompt = tab.systemPrompt.ifBlank { defaultPromptForTab(tab) }
-                val raw = LlmClient.analyzeImage(baseUrl, credential.apiKey, corrected, tab.model, prompt, tab.maxTokens, userContext)
+                val raw = LlmClient.analyzeImage(baseUrl, credential.apiKey, corrected, tab.model, prompt, tab.maxTokens, opts.userContext)
                 val (extracted, body) = LlmClient.extractFilename(raw)
                 markdown = body
                 extractedFilename = extracted
@@ -410,8 +459,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         onProgress("Naming document…")
         val filename = extractedFilename ?: fallbackFilename(markdown)
 
+        opts.beforeSave(hasError)
         onProgress("Saving…")
-        val baseName = saveFiles(corrected, filename, markdown, s, location, ocrImages, tab.model, userContext)
+        val baseName = saveFiles(corrected, filename, markdown, s, location, ocrImages, tab.model, opts)
 
         return Triple(baseName, markdown, hasError)
     }
@@ -423,15 +473,16 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         tabIndex: Int,
         s: AppSettings,
         location: LocationData?,
-        userContext: String,
+        opts: SaveOptions,
         onProgress: (String) -> Unit = {}
     ): Triple<String, String, Boolean> {
         val tab = tabAt(s, tabIndex)
 
         if (tab.noLlm) {
             val filename = LocalTime.now().format(DateTimeFormatter.ofPattern("HHmmss"))
+            opts.beforeSave(false)
             onProgress("Saving…")
-            val baseName = saveMultipleFiles(corrected, filename, "", s, location, userContext = userContext)
+            val baseName = saveMultipleFiles(corrected, filename, "", s, location, opts = opts)
             return Triple(baseName, "", false)
         }
 
@@ -456,7 +507,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 ocrImages = imgs
             } else {
                 val prompt = tab.systemPrompt.ifBlank { defaultPromptForTab(tab) }
-                val raw = LlmClient.analyzeImages(baseUrl, credential.apiKey, corrected, tab.model, prompt, tab.maxTokens, userContext)
+                val raw = LlmClient.analyzeImages(baseUrl, credential.apiKey, corrected, tab.model, prompt, tab.maxTokens, opts.userContext)
                 val (extracted, body) = LlmClient.extractFilename(raw)
                 markdown = body
                 extractedFilename = extracted
@@ -468,8 +519,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
         val filename = extractedFilename ?: fallbackFilename(markdown)
 
+        opts.beforeSave(hasError)
         onProgress("Saving…")
-        val baseName = saveMultipleFiles(corrected, filename, markdown, s, location, ocrImages, tab.model, userContext)
+        val baseName = saveMultipleFiles(corrected, filename, markdown, s, location, ocrImages, tab.model, opts)
 
         return Triple(baseName, markdown, hasError)
     }
@@ -519,21 +571,59 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     /** Quote a string for a YAML double-quoted scalar. */
     /**
-     * The `context:` frontmatter value of an earlier capture's note, so a resubmit sends the
-     * same context. Best-effort: a missing or hand-edited note just means no context.
+     * The YAML frontmatter of an earlier capture's note as key → unquoted value (the flat,
+     * one-line-per-key form [buildFrontmatter] writes). Best-effort: a missing or hand-edited
+     * note yields an empty map.
      */
-    private fun readStoredContext(folder: DocumentFile, baseName: String): String = runCatching {
-        val note = folder.findFile("$baseName.md") ?: return ""
+    private fun readFrontmatter(folder: DocumentFile, baseName: String): Map<String, String> = runCatching {
+        val note = folder.findFile("$baseName.md") ?: return emptyMap()
         val text = getApplication<Application>().contentResolver.openInputStream(note.uri)
-            ?.use { it.readBytes().toString(Charsets.UTF_8) } ?: return ""
-        if (!text.startsWith("---")) return ""
-        val line = text.lineSequence().drop(1).takeWhile { it.trim() != "---" }
-            .firstOrNull { it.startsWith("context:") } ?: return ""
-        val raw = line.removePrefix("context:").trim()
-        if (raw.length >= 2 && raw.startsWith("\"") && raw.endsWith("\"")) {
-            Regex("""\\(.)""").replace(raw.substring(1, raw.length - 1)) { it.groupValues[1] }
-        } else raw
-    }.getOrDefault("")
+            ?.use { it.readBytes().toString(Charsets.UTF_8) } ?: return emptyMap()
+        if (!text.startsWith("---")) return emptyMap()
+        text.lineSequence().drop(1).takeWhile { it.trim() != "---" }
+            .mapNotNull { line ->
+                val i = line.indexOf(':').takeIf { it > 0 } ?: return@mapNotNull null
+                val raw = line.substring(i + 1).trim()
+                val value = if (raw.length >= 2 && raw.startsWith("\"") && raw.endsWith("\"")) {
+                    Regex("""\\(.)""").replace(raw.substring(1, raw.length - 1)) { it.groupValues[1] }
+                } else raw
+                line.substring(0, i).trim() to value
+            }
+            .toMap()
+    }.getOrDefault(emptyMap())
+
+    private fun storedLocation(frontmatter: Map<String, String>): LocationData? {
+        val lat = frontmatter["latitude"]?.toDoubleOrNull() ?: return null
+        val lon = frontmatter["longitude"]?.toDoubleOrNull() ?: return null
+        return LocationData(lat, lon)
+    }
+
+    /** "2026-12-01" from "2026-12-01-whiteboard-notes". */
+    private val DATE_PREFIX = Regex("^\\d{4}-\\d{2}-\\d{2}")
+
+    /** Renames the note and its resources folder out of the way so the new note can reuse the name. */
+    private fun moveAside(folder: DocumentFile, baseName: String): MovedNote {
+        val md  = folder.findFile("$baseName.md")
+        val res = folder.findFile("_resources")?.findFile(baseName)
+        val moved = MovedNote(baseName, md, res)
+        val tmp = "$baseName.replacing"
+        if (md != null && !md.renameTo("$tmp.md")) error("Could not move the original note aside")
+        if (res != null && !res.renameTo(tmp)) {
+            restoreMoved(moved)
+            error("Could not move the original images aside")
+        }
+        return moved
+    }
+
+    private fun restoreMoved(moved: MovedNote) {
+        moved.md?.takeIf { it.name != "${moved.baseName}.md" }?.renameTo("${moved.baseName}.md")
+        moved.resources?.takeIf { it.name != moved.baseName }?.renameTo(moved.baseName)
+    }
+
+    private fun deleteMoved(moved: MovedNote) {
+        moved.md?.delete()
+        moved.resources?.delete()   // SAF deletes a directory document recursively
+    }
 
     private fun yamlQuote(value: String): String =
         "\"" + value.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", " ") + "\""
@@ -574,13 +664,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         locationData: LocationData?,
         ocrImages: List<Pair<String, ByteArray>> = emptyList(),
         model: String = "",
-        userContext: String = ""
+        opts: SaveOptions = SaveOptions()
     ): String = withContext(Dispatchers.IO) {
         val context: Context = getApplication()
         val folder = DocumentFile.fromTreeUri(context, Uri.parse(settings.outputFolderUri))
             ?: error("Cannot access output folder")
 
-        val dateStr   = LocalDate.now().format(DateTimeFormatter.ofPattern("yyyy-MM-dd"))
+        val dateStr   = opts.datePrefix ?: LocalDate.now().format(DateTimeFormatter.ofPattern("yyyy-MM-dd"))
         val resources = getOrCreateDir(folder, "_resources")
         val baseName  = uniqueBaseName(folder, resources, "$dateStr-$filename")
 
@@ -606,7 +696,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             try { reverseGeocode(locationData) } catch (_: Exception) { locationData }
         } else null
 
-        val mdContent = "${buildFrontmatter(fullLocation, model, userContext)}$processedMarkdown\n\n![$baseName](_resources/$baseName/image.jpg)\n"
+        val mdContent = "${buildFrontmatter(fullLocation, model, opts.userContext)}$processedMarkdown\n\n![$baseName](_resources/$baseName/image.jpg)\n"
         val mdFile = folder.createFile("text/markdown", "$baseName.md")
             ?: error("Cannot create markdown file")
         context.contentResolver.openOutputStream(mdFile.uri)?.use { it.write(mdContent.toByteArray()) }
@@ -622,13 +712,13 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         locationData: LocationData?,
         ocrImages: List<Pair<String, ByteArray>> = emptyList(),
         model: String = "",
-        userContext: String = ""
+        opts: SaveOptions = SaveOptions()
     ): String = withContext(Dispatchers.IO) {
         val context: Context = getApplication()
         val folder = DocumentFile.fromTreeUri(context, Uri.parse(settings.outputFolderUri))
             ?: error("Cannot access output folder")
 
-        val dateStr   = LocalDate.now().format(DateTimeFormatter.ofPattern("yyyy-MM-dd"))
+        val dateStr   = opts.datePrefix ?: LocalDate.now().format(DateTimeFormatter.ofPattern("yyyy-MM-dd"))
         val resources = getOrCreateDir(folder, "_resources")
         val baseName  = uniqueBaseName(folder, resources, "$dateStr-$filename")
 
@@ -659,7 +749,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             try { reverseGeocode(locationData) } catch (_: Exception) { locationData }
         } else null
 
-        val mdContent = "${buildFrontmatter(fullLocation, model, userContext)}$processedMarkdown\n\n$imageRefs"
+        val mdContent = "${buildFrontmatter(fullLocation, model, opts.userContext)}$processedMarkdown\n\n$imageRefs"
         val mdFile = folder.createFile("text/markdown", "$baseName.md")
             ?: error("Cannot create markdown file")
         context.contentResolver.openOutputStream(mdFile.uri)?.use { it.write(mdContent.toByteArray()) }
