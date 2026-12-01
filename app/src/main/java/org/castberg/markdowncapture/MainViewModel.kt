@@ -122,6 +122,36 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _pendingImages = mutableListOf<ByteArray>()
 
+    /** When on, every capture (camera, gallery, or a multi-image Send) asks for context text first. */
+    var isContextMode by mutableStateOf(false)
+        private set
+
+    fun toggleContextMode() { isContextMode = !isContextMode }
+
+    /** A capture waiting on the context dialog. */
+    sealed class PendingContext {
+        class Single(val bytes: ByteArray) : PendingContext()
+        data class Multi(val count: Int) : PendingContext()
+    }
+
+    var pendingContext by mutableStateOf<PendingContext?>(null)
+        private set
+
+    /** Called from the context dialog; a blank [text] sends the capture without context. */
+    fun submitContext(text: String) {
+        when (val p = pendingContext) {
+            is PendingContext.Single -> { pendingContext = null; startSingleCapture(p.bytes, text.trim()) }
+            is PendingContext.Multi  -> { pendingContext = null; startMultiCapture(text.trim()) }
+            null -> {}
+        }
+    }
+
+    /** Throws away a single photo waiting on the dialog; queued multi-mode photos stay queued. */
+    fun discardPendingContext() {
+        pendingContext = null
+        startInactivityTimer()
+    }
+
     /**
      * Whether the app may close itself (screen-off or inactivity). Only from the bare
      * camera screen with nothing in flight: finishing clears the ViewModel, which would
@@ -129,7 +159,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
      * note or error message the user is still reading.
      */
     val canAutoClose: Boolean
-        get() = screen is Screen.Camera && backgroundJobCount == 0 && pendingImageCount == 0
+        get() = screen is Screen.Camera && backgroundJobCount == 0 && pendingImageCount == 0 &&
+                pendingContext == null
 
     fun toggleMultiMode() {
         isMultiMode = !isMultiMode
@@ -185,6 +216,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             pendingImageCount = _pendingImages.size
             return
         }
+        if (isContextMode) {
+            pendingContext = PendingContext.Single(bytes)
+            return
+        }
+        startSingleCapture(bytes, "")
+    }
+
+    private fun startSingleCapture(bytes: ByteArray, userContext: String) {
         lastImageBytes = bytes
         screen = Screen.Camera
         val location = getLastKnownLocation()
@@ -195,7 +234,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val corrected = fixImageOrientation(bytes, s.imageQuality)
                 lastImageBytes = corrected
 
-                val (baseName, markdown, hasError) = processAndSaveSingleImage(corrected, activeTabIndex, s, location)
+                val (baseName, markdown, hasError) = processAndSaveSingleImage(corrected, activeTabIndex, s, location, userContext)
 
                 settingsRepo.addRecord(CaptureRecord(
                     id        = System.currentTimeMillis().toString(),
@@ -220,6 +259,15 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     fun onSendMultiImages() {
         cancelInactivityTimer()
+        if (_pendingImages.isEmpty()) return
+        if (isContextMode) {
+            pendingContext = PendingContext.Multi(_pendingImages.size)
+            return
+        }
+        startMultiCapture("")
+    }
+
+    private fun startMultiCapture(userContext: String) {
         val images = _pendingImages.toList()
         if (images.isEmpty()) return
         _pendingImages.clear()
@@ -231,7 +279,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val s = settings.value
                 val corrected = images.map { fixImageOrientation(it, s.imageQuality) }
 
-                val (baseName, markdown, hasError) = processAndSaveMultipleImages(corrected, activeTabIndex, s, location)
+                val (baseName, markdown, hasError) = processAndSaveMultipleImages(corrected, activeTabIndex, s, location, userContext)
 
                 settingsRepo.addRecord(CaptureRecord(
                     id        = System.currentTimeMillis().toString(),
@@ -277,6 +325,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                         .sortedBy { it.first }
                         .map { it.second }
                 if (imageFiles.isEmpty()) error("Image not found")
+                val userContext = withContext(Dispatchers.IO) { readStoredContext(folder, record.baseName) }
                 val images = withContext(Dispatchers.IO) {
                     imageFiles.map { file ->
                         context.contentResolver.openInputStream(file.uri)?.use { it.readBytes() }
@@ -290,9 +339,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
                 val onProgress = { step: String -> screen = Screen.Processing(step) }
                 val (baseName, markdown, hasError) = if (corrected.size == 1) {
-                    processAndSaveSingleImage(corrected.first(), tabIndex, s, location, onProgress)
+                    processAndSaveSingleImage(corrected.first(), tabIndex, s, location, userContext, onProgress)
                 } else {
-                    processAndSaveMultipleImages(corrected, tabIndex, s, location, onProgress)
+                    processAndSaveMultipleImages(corrected, tabIndex, s, location, userContext, onProgress)
                 }
 
                 settingsRepo.addRecord(CaptureRecord(
@@ -321,6 +370,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         tabIndex: Int,
         s: AppSettings,
         location: LocationData?,
+        userContext: String,
         onProgress: (String) -> Unit = {}
     ): Triple<String, String, Boolean> {
         val tab = tabAt(s, tabIndex)
@@ -328,7 +378,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (tab.noLlm) {
             val filename = LocalTime.now().format(DateTimeFormatter.ofPattern("HHmmss"))
             onProgress("Saving…")
-            val baseName = saveFiles(corrected, filename, "", s, location)
+            val baseName = saveFiles(corrected, filename, "", s, location, userContext = userContext)
             return Triple(baseName, "", false)
         }
 
@@ -347,7 +397,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 ocrImages = result.extractedImages
             } else {
                 val prompt = tab.systemPrompt.ifBlank { defaultPromptForTab(tab) }
-                val raw = LlmClient.analyzeImage(baseUrl, credential.apiKey, corrected, tab.model, prompt, tab.maxTokens)
+                val raw = LlmClient.analyzeImage(baseUrl, credential.apiKey, corrected, tab.model, prompt, tab.maxTokens, userContext)
                 val (extracted, body) = LlmClient.extractFilename(raw)
                 markdown = body
                 extractedFilename = extracted
@@ -361,7 +411,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val filename = extractedFilename ?: fallbackFilename(markdown)
 
         onProgress("Saving…")
-        val baseName = saveFiles(corrected, filename, markdown, s, location, ocrImages, tab.model)
+        val baseName = saveFiles(corrected, filename, markdown, s, location, ocrImages, tab.model, userContext)
 
         return Triple(baseName, markdown, hasError)
     }
@@ -373,6 +423,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         tabIndex: Int,
         s: AppSettings,
         location: LocationData?,
+        userContext: String,
         onProgress: (String) -> Unit = {}
     ): Triple<String, String, Boolean> {
         val tab = tabAt(s, tabIndex)
@@ -380,7 +431,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         if (tab.noLlm) {
             val filename = LocalTime.now().format(DateTimeFormatter.ofPattern("HHmmss"))
             onProgress("Saving…")
-            val baseName = saveMultipleFiles(corrected, filename, "", s, location)
+            val baseName = saveMultipleFiles(corrected, filename, "", s, location, userContext = userContext)
             return Triple(baseName, "", false)
         }
 
@@ -405,7 +456,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 ocrImages = imgs
             } else {
                 val prompt = tab.systemPrompt.ifBlank { defaultPromptForTab(tab) }
-                val raw = LlmClient.analyzeImages(baseUrl, credential.apiKey, corrected, tab.model, prompt, tab.maxTokens)
+                val raw = LlmClient.analyzeImages(baseUrl, credential.apiKey, corrected, tab.model, prompt, tab.maxTokens, userContext)
                 val (extracted, body) = LlmClient.extractFilename(raw)
                 markdown = body
                 extractedFilename = extracted
@@ -418,7 +469,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         val filename = extractedFilename ?: fallbackFilename(markdown)
 
         onProgress("Saving…")
-        val baseName = saveMultipleFiles(corrected, filename, markdown, s, location, ocrImages, tab.model)
+        val baseName = saveMultipleFiles(corrected, filename, markdown, s, location, ocrImages, tab.model, userContext)
 
         return Triple(baseName, markdown, hasError)
     }
@@ -467,10 +518,27 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             ?: error("Cannot create directory: $name")
 
     /** Quote a string for a YAML double-quoted scalar. */
+    /**
+     * The `context:` frontmatter value of an earlier capture's note, so a resubmit sends the
+     * same context. Best-effort: a missing or hand-edited note just means no context.
+     */
+    private fun readStoredContext(folder: DocumentFile, baseName: String): String = runCatching {
+        val note = folder.findFile("$baseName.md") ?: return ""
+        val text = getApplication<Application>().contentResolver.openInputStream(note.uri)
+            ?.use { it.readBytes().toString(Charsets.UTF_8) } ?: return ""
+        if (!text.startsWith("---")) return ""
+        val line = text.lineSequence().drop(1).takeWhile { it.trim() != "---" }
+            .firstOrNull { it.startsWith("context:") } ?: return ""
+        val raw = line.removePrefix("context:").trim()
+        if (raw.length >= 2 && raw.startsWith("\"") && raw.endsWith("\"")) {
+            Regex("""\\(.)""").replace(raw.substring(1, raw.length - 1)) { it.groupValues[1] }
+        } else raw
+    }.getOrDefault("")
+
     private fun yamlQuote(value: String): String =
         "\"" + value.replace("\\", "\\\\").replace("\"", "\\\"").replace("\n", " ") + "\""
 
-    private fun buildFrontmatter(location: LocationData?, model: String) = buildString {
+    private fun buildFrontmatter(location: LocationData?, model: String, userContext: String) = buildString {
         append("---\n")
         if (location != null) {
             append("latitude: ${location.latitude}\n")
@@ -480,6 +548,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             append("map: ${yamlQuote("https://www.google.com/maps?q=${location.latitude},${location.longitude}")}\n")
         }
         if (model.isNotBlank()) append("model: ${yamlQuote(model)}\n")
+        if (userContext.isNotBlank()) append("context: ${yamlQuote(userContext)}\n")
         append("---\n\n")
     }
 
@@ -504,7 +573,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         settings: AppSettings,
         locationData: LocationData?,
         ocrImages: List<Pair<String, ByteArray>> = emptyList(),
-        model: String = ""
+        model: String = "",
+        userContext: String = ""
     ): String = withContext(Dispatchers.IO) {
         val context: Context = getApplication()
         val folder = DocumentFile.fromTreeUri(context, Uri.parse(settings.outputFolderUri))
@@ -536,7 +606,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             try { reverseGeocode(locationData) } catch (_: Exception) { locationData }
         } else null
 
-        val mdContent = "${buildFrontmatter(fullLocation, model)}$processedMarkdown\n\n![$baseName](_resources/$baseName/image.jpg)\n"
+        val mdContent = "${buildFrontmatter(fullLocation, model, userContext)}$processedMarkdown\n\n![$baseName](_resources/$baseName/image.jpg)\n"
         val mdFile = folder.createFile("text/markdown", "$baseName.md")
             ?: error("Cannot create markdown file")
         context.contentResolver.openOutputStream(mdFile.uri)?.use { it.write(mdContent.toByteArray()) }
@@ -551,7 +621,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         settings: AppSettings,
         locationData: LocationData?,
         ocrImages: List<Pair<String, ByteArray>> = emptyList(),
-        model: String = ""
+        model: String = "",
+        userContext: String = ""
     ): String = withContext(Dispatchers.IO) {
         val context: Context = getApplication()
         val folder = DocumentFile.fromTreeUri(context, Uri.parse(settings.outputFolderUri))
@@ -588,7 +659,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             try { reverseGeocode(locationData) } catch (_: Exception) { locationData }
         } else null
 
-        val mdContent = "${buildFrontmatter(fullLocation, model)}$processedMarkdown\n\n$imageRefs"
+        val mdContent = "${buildFrontmatter(fullLocation, model, userContext)}$processedMarkdown\n\n$imageRefs"
         val mdFile = folder.createFile("text/markdown", "$baseName.md")
             ?: error("Cannot create markdown file")
         context.contentResolver.openOutputStream(mdFile.uri)?.use { it.write(mdContent.toByteArray()) }

@@ -30,6 +30,7 @@ import androidx.compose.foundation.pager.rememberPagerState
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.CameraAlt
+import androidx.compose.material.icons.filled.EditNote
 import androidx.compose.material.icons.filled.FlashAuto
 import androidx.compose.material.icons.filled.FlashOff
 import androidx.compose.material.icons.filled.FlashOn
@@ -40,6 +41,12 @@ import androidx.compose.material.icons.filled.Settings
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.text.input.KeyboardCapitalization
+import androidx.compose.ui.window.DialogProperties
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
@@ -131,7 +138,12 @@ fun CameraScreen(
     onViewCapture: (CaptureRecord) -> Unit,
     onSetActiveTab: (Int) -> Unit,
     onToggleMultiMode: () -> Unit,
-    onSendMultiImages: () -> Unit
+    onSendMultiImages: () -> Unit,
+    isContextMode: Boolean,
+    onToggleContextMode: () -> Unit,
+    contextDialogImageCount: Int?,
+    onSubmitContext: (String) -> Unit,
+    onDiscardPendingContext: () -> Unit
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -508,28 +520,47 @@ fun CameraScreen(
                             Icon(Icons.Default.CameraAlt, contentDescription = "Capture")
                         }
 
-                        // Right: multi-image toggle
-                        BadgedBox(
-                            badge = {
-                                if (isMultiMode && pendingImageCount > 0)
-                                    Badge { Text("$pendingImageCount") }
-                            },
+                        // Right: context toggle + multi-image toggle
+                        Row(
                             modifier = Modifier
                                 .align(Alignment.CenterEnd)
-                                .padding(end = 16.dp)
+                                .padding(end = 16.dp),
+                            verticalAlignment = Alignment.CenterVertically
                         ) {
-                            IconButton(onClick = onToggleMultiMode) {
+                            IconButton(onClick = onToggleContextMode) {
                                 Icon(
-                                    Icons.Default.PhotoLibrary,
-                                    contentDescription = "Multi-image mode",
-                                    tint = if (isMultiMode) MaterialTheme.colorScheme.primary else Color.White
+                                    Icons.Default.EditNote,
+                                    contentDescription = if (isContextMode) "Add context: on" else "Add context: off",
+                                    tint = if (isContextMode) MaterialTheme.colorScheme.primary else Color.White
                                 )
+                            }
+                            BadgedBox(
+                                badge = {
+                                    if (isMultiMode && pendingImageCount > 0)
+                                        Badge { Text("$pendingImageCount") }
+                                }
+                            ) {
+                                IconButton(onClick = onToggleMultiMode) {
+                                    Icon(
+                                        Icons.Default.PhotoLibrary,
+                                        contentDescription = "Multi-image mode",
+                                        tint = if (isMultiMode) MaterialTheme.colorScheme.primary else Color.White
+                                    )
+                                }
                             }
                         }
                     }
                 }
             }
         }
+    }
+
+    if (contextDialogImageCount != null) {
+        ContextDialog(
+            imageCount = contextDialogImageCount,
+            onSubmit   = onSubmitContext,
+            onDiscard  = onDiscardPendingContext
+        )
     }
 
     if (showHistory) {
@@ -539,4 +570,50 @@ fun CameraScreen(
             onDismiss = { showHistory = false }
         )
     }
+}
+
+/**
+ * Asks for free-text context before a capture is sent. Not dismissable by tapping outside:
+ * the photo is held until the user picks Send or Discard, so a stray tap can't lose it.
+ */
+@Composable
+private fun ContextDialog(
+    imageCount: Int,
+    onSubmit: (String) -> Unit,
+    onDiscard: () -> Unit
+) {
+    var text by rememberSaveable { mutableStateOf("") }
+    val focusRequester = remember { FocusRequester() }
+    LaunchedEffect(Unit) { runCatching { focusRequester.requestFocus() } }
+
+    AlertDialog(
+        onDismissRequest = {},
+        properties = DialogProperties(dismissOnClickOutside = false, dismissOnBackPress = false),
+        title = { Text(if (imageCount > 1) "Context for $imageCount images" else "Add context") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    "Anything the AI should know: what this is, where, who, or what to focus on. " +
+                        "Leave empty to send without context.",
+                    style = MaterialTheme.typography.bodySmall
+                )
+                OutlinedTextField(
+                    value = text,
+                    onValueChange = { text = it },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .heightIn(min = 120.dp)
+                        .focusRequester(focusRequester),
+                    placeholder = { Text("e.g. Whiteboard from the Q3 planning meeting") },
+                    keyboardOptions = KeyboardOptions(capitalization = KeyboardCapitalization.Sentences)
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = { onSubmit(text) }) { Text("Send") }
+        },
+        dismissButton = {
+            TextButton(onClick = onDiscard) { Text(if (imageCount > 1) "Back" else "Discard") }
+        }
+    )
 }

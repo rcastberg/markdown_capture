@@ -64,7 +64,16 @@ class MainActivity : ComponentActivity() {
                         onViewCapture        = viewModel::viewCapture,
                         onSetActiveTab       = viewModel::onTabSelected,
                         onToggleMultiMode    = viewModel::toggleMultiMode,
-                        onSendMultiImages    = viewModel::onSendMultiImages
+                        onSendMultiImages    = viewModel::onSendMultiImages,
+                        isContextMode        = viewModel.isContextMode,
+                        onToggleContextMode  = viewModel::toggleContextMode,
+                        contextDialogImageCount = when (val p = viewModel.pendingContext) {
+                            is MainViewModel.PendingContext.Single -> 1
+                            is MainViewModel.PendingContext.Multi  -> p.count
+                            null -> null
+                        },
+                        onSubmitContext         = viewModel::submitContext,
+                        onDiscardPendingContext = viewModel::discardPendingContext
                     )
                     is MainViewModel.Screen.Settings -> SettingsScreen(
                         settings       = settings,

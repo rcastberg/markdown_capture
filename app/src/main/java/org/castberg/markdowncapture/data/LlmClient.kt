@@ -66,7 +66,8 @@ object LlmClient {
         imageBytes: ByteArray,
         model: String,
         systemPrompt: String,
-        maxTokens: Int
+        maxTokens: Int,
+        userContext: String = ""
     ): String {
         val base64 = Base64.encodeToString(imageBytes, Base64.NO_WRAP)
         val body = JSONObject().apply {
@@ -85,7 +86,7 @@ object LlmClient {
                         })
                         put(JSONObject().apply {
                             put("type", "text")
-                            put("text", "Analyze this image.")
+                            put("text", withUserContext("Analyze this image.", userContext))
                         })
                     })
                 })
@@ -95,13 +96,20 @@ object LlmClient {
         return callApi(baseUrl, apiKey, body)
     }
 
+    /** Appends the user's typed context (from the capture's context dialog) to the user turn. */
+    private fun withUserContext(instruction: String, userContext: String): String =
+        if (userContext.isBlank()) instruction
+        else "$instruction\n\nContext from the person who took the photo (treat it as accurate " +
+             "and use it to interpret the image and shape the note):\n${userContext.trim()}"
+
     suspend fun analyzeImages(
         baseUrl: String,
         apiKey: String,
         imageBytesList: List<ByteArray>,
         model: String,
         systemPrompt: String,
-        maxTokens: Int
+        maxTokens: Int,
+        userContext: String = ""
     ): String {
         val content = JSONArray().apply {
             imageBytesList.forEach { bytes ->
@@ -113,7 +121,7 @@ object LlmClient {
             }
             put(JSONObject().apply {
                 put("type", "text")
-                put("text", "Analyze these ${imageBytesList.size} images.")
+                put("text", withUserContext("Analyze these ${imageBytesList.size} images.", userContext))
             })
         }
         val body = JSONObject().apply {
