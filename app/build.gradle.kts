@@ -36,8 +36,8 @@ android {
         targetSdk = 36
         // Bump versionCode for every build installed over an existing one; Android
         // refuses a downgrade. versionName is what shows in Settings > Apps.
-        versionCode = 8
-        versionName = "1.7"
+        versionCode = 9
+        versionName = "1.8"
         buildConfigField("long", "BUILD_TIME", "${System.currentTimeMillis()}L")
     }
 

@@ -16,6 +16,9 @@ data class OcrResult(
     val extractedImages: List<Pair<String, ByteArray>>  // image-id -> bytes
 )
 
+/** A non-2xx answer from a provider; [code] lets callers tell a busy server (429/5xx) from a bad request. */
+class ApiException(val code: Int, message: String) : Exception(message)
+
 object LlmClient {
 
     private val client = OkHttpClient.Builder()
@@ -240,7 +243,7 @@ object LlmClient {
 
         val responseBody = client.newCall(request).execute().use { response ->
             val rb = response.body?.string() ?: throw Exception("Empty OCR response")
-            if (!response.isSuccessful) throw Exception("OCR error ${response.code}: $rb")
+            if (!response.isSuccessful) throw ApiException(response.code, "OCR error ${response.code}: $rb")
             rb
         }
 
@@ -372,7 +375,7 @@ object LlmClient {
 
             val body = client.newCall(request).execute().use { response ->
                 val b = response.body?.string() ?: throw Exception("Empty response from API")
-                if (!response.isSuccessful) throw Exception("API error ${response.code}: $b")
+                if (!response.isSuccessful) throw ApiException(response.code, "API error ${response.code}: $b")
                 b
             }
 

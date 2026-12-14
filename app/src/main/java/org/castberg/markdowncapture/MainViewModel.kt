@@ -30,8 +30,10 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import org.castberg.markdowncapture.data.ApiException
 import org.castberg.markdowncapture.data.AppSettings
 import org.castberg.markdowncapture.data.CaptureRecord
 import org.castberg.markdowncapture.data.DEFAULT_TABS
@@ -44,6 +46,7 @@ import org.castberg.markdowncapture.data.providerByName
 import org.json.JSONObject
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
+import java.io.IOException
 import java.time.LocalDate
 import java.time.LocalTime
 import java.time.format.DateTimeFormatter
@@ -64,6 +67,11 @@ private class MovedNote(val baseName: String, val md: DocumentFile?, val resourc
 
 /** Automatic retries per failed capture before it is left for a manual resubmit. */
 private const val MAX_RECOVERY_ATTEMPTS = 3
+
+/** Waits before each in-place retry of a transient LLM failure (see MainViewModel.withNetworkRetry). */
+private val RETRY_DELAYS_MS = longArrayOf(10_000L, 30_000L, 60_000L)
+/** How long a retry waits for a validated connection before trying anyway. */
+private const val NETWORK_WAIT_MS = 5 * 60 * 1000L
 
 private data class LocationData(
     val latitude: Double,
@@ -136,8 +144,21 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
     var pendingImageCount by mutableStateOf(0)
         private set
 
-    var backgroundJobCount by mutableStateOf(0)
-        private set
+    private var jobCount by mutableStateOf(0)
+
+    /** Captures, resubmits and recoveries in flight; non-zero keeps [ProcessingService] running. */
+    var backgroundJobCount: Int
+        get() = jobCount
+        private set(value) {
+            val previous = jobCount
+            jobCount = value
+            ProcessingService.update(getApplication(), previous, value)
+        }
+
+    override fun onCleared() {
+        ProcessingService.update(getApplication(), jobCount, 0)
+        super.onCleared()
+    }
 
     private val _pendingImages = mutableListOf<ByteArray>()
 
@@ -501,6 +522,30 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         return s.tabs.indexOfFirst { !it.noLlm && it.model == model }.takeIf { it >= 0 }
     }
 
+    /**
+     * Runs an LLM call, retrying transient failures in place: a dropped or timed-out connection
+     * (IOException, e.g. "Software caused connection abort" on a network change), a busy server
+     * (429) or a server error (5xx). Before each retry it waits [RETRY_DELAYS_MS] and then for a
+     * validated connection (up to [NETWORK_WAIT_MS]), so a retry starts as soon as the network is
+     * back. Anything else (bad key, unknown model, unparseable answer) fails at once, as do the
+     * transient errors once the retries are used up; recovery on the next start then takes over.
+     * ProcessingService's wake lock keeps the CPU up through the waits.
+     */
+    private suspend fun <T> withNetworkRetry(onProgress: (String) -> Unit, block: suspend () -> T): T {
+        var attempt = 0
+        while (true) {
+            try {
+                return block()
+            } catch (e: Exception) {
+                val transient = e is IOException || (e is ApiException && (e.code == 429 || e.code >= 500))
+                if (!transient || attempt >= RETRY_DELAYS_MS.size) throw e
+                onProgress("Connection problem, retrying (${attempt + 1}/${RETRY_DELAYS_MS.size})…")
+                delay(RETRY_DELAYS_MS[attempt++])
+                withTimeoutOrNull(NETWORK_WAIT_MS) { while (!hasInternet()) delay(5_000L) }
+            }
+        }
+    }
+
     private fun hasInternet(): Boolean {
         val cm = getApplication<Application>().getSystemService(ConnectivityManager::class.java)
         val caps = cm.getNetworkCapabilities(cm.activeNetwork) ?: return false
@@ -538,12 +583,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
         try {
             if (isMistralOcr(tab.model)) {
-                val result = LlmClient.ocrImage(baseUrl, credential.apiKey, corrected)
+                val result = withNetworkRetry(onProgress) { LlmClient.ocrImage(baseUrl, credential.apiKey, corrected) }
                 markdown  = result.markdown
                 ocrImages = result.extractedImages
             } else {
                 val prompt = tab.systemPrompt.ifBlank { defaultPromptForTab(tab) }
-                val raw = LlmClient.analyzeImage(baseUrl, credential.apiKey, corrected, tab.model, prompt, tab.maxTokens, opts.userContext)
+                val raw = withNetworkRetry(onProgress) {
+                    LlmClient.analyzeImage(baseUrl, credential.apiKey, corrected, tab.model, prompt, tab.maxTokens, opts.userContext)
+                }
                 val (extracted, body) = LlmClient.extractFilename(raw)
                 markdown = body
                 extractedFilename = extracted
@@ -596,7 +643,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val parts = mutableListOf<String>()
                 val imgs  = mutableListOf<Pair<String, ByteArray>>()
                 corrected.forEach { bytes ->
-                    val result = LlmClient.ocrImage(baseUrl, credential.apiKey, bytes)
+                    val result = withNetworkRetry(onProgress) { LlmClient.ocrImage(baseUrl, credential.apiKey, bytes) }
                     parts.add(result.markdown)
                     imgs.addAll(result.extractedImages)
                 }
@@ -604,7 +651,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 ocrImages = imgs
             } else {
                 val prompt = tab.systemPrompt.ifBlank { defaultPromptForTab(tab) }
-                val raw = LlmClient.analyzeImages(baseUrl, credential.apiKey, corrected, tab.model, prompt, tab.maxTokens, opts.userContext)
+                val raw = withNetworkRetry(onProgress) {
+                    LlmClient.analyzeImages(baseUrl, credential.apiKey, corrected, tab.model, prompt, tab.maxTokens, opts.userContext)
+                }
                 val (extracted, body) = LlmClient.extractFilename(raw)
                 markdown = body
                 extractedFilename = extracted

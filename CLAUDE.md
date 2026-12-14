@@ -30,9 +30,10 @@ MainActivity
 |------|---------|
 | `MainActivity.kt` | Entry point; wires ViewModel state to Composable screens |
 | `MainViewModel.kt` | Capture workflow, location lookup, file saving, navigation, `activeTabIndex` |
+| `ProcessingService.kt` | Foreground service (type `dataSync`) + partial wake lock while `backgroundJobCount > 0` |
 | `data/AppSettings.kt` | `AppSettings`, `TabConfig`, `ProviderCredential`, `DEFAULT_TABS` |
 | `data/SettingsRepository.kt` | DataStore-backed persistence; migrates old flat keys on first run |
-| `data/LlmClient.kt` | OkHttp client: chat/completions + Mistral OCR endpoint, `OcrResult` |
+| `data/LlmClient.kt` | OkHttp client: chat/completions + Mistral OCR endpoint, `OcrResult`; non-2xx answers throw `ApiException(code, …)` |
 | `data/ProviderConfig.kt` | Provider/model catalogue (OpenAI, OpenRouter, Google, Mistral, Custom) |
 | `data/CaptureRecord.kt` | Capture history entry (serialised to/from JSON) |
 | `ui/CameraScreen.kt` | Camera preview, filled tab row + HorizontalPager, pinch-zoom, lens+zoom group, shutter feedback, gallery picker |
@@ -132,7 +133,8 @@ Camera is requested together with `ACCESS_COARSE_LOCATION` **and** `ACCESS_FINE_
    - `noLlm` tabs skip the LLM entirely and use a `HHmmss` timestamp as the filename
    - **TRANSCRIBE + `mistral-ocr-latest`**: `LlmClient.ocrImage()` → `OcrResult`
    - **Other modes**: `LlmClient.analyzeImage(baseUrl, apiKey, bytes, model, prompt, maxTokens)` → markdown. The system prompt sent to the model has `LlmClient`'s `FILENAME_LINE_INSTRUCTION` appended (invisibly — it's not part of the tab's editable prompt text), asking it to prefix its response with a `FILENAME: <kebab-case-name>` line before the note itself. `LlmClient.extractFilename(raw)` strips that line and returns `(filename, markdown)` — so the name comes from the model actually looking at the image, in the same call, at no extra cost
-   - LLM errors are caught: fallback markdown `"> Analysis failed: …"` is used, `hasError = true`
+   - Every LLM call (`analyzeImage(s)`, and each `ocrImage` page separately) goes through `withNetworkRetry`: a transient failure is retried in place up to 3 times. Transient means an `IOException` (dropped or timed-out connection, e.g. "Software caused connection abort") or an `ApiException` with 429 or 5xx. Before each retry it waits 10 s / 30 s / 60 s (`RETRY_DELAYS_MS`), then for a validated connection (polled every 5 s, up to `NETWORK_WAIT_MS` = 5 min). Other errors (bad key, unknown model, 4xx, unparseable answer) fail at once. `ProcessingService`'s wake lock (30-minute cap) keeps the CPU up during the waits. Resubmit shows "Connection problem, retrying (n/3)…" on its progress screen.
+   - LLM errors that remain after the retries are caught: fallback markdown `"> Analysis failed: …"` is used, `hasError = true`, and recovery on the next start takes over
    - If no `FILENAME:` line was returned (model ignored it, or a **Mistral OCR** capture, whose `/ocr` endpoint takes no custom instructions), `MainViewModel.fallbackFilename()` slugifies the note's first heading locally — no extra LLM call
    - `getLastKnownLocation()` → GPS coordinates
    - `reverseGeocode()` → human-readable address via Nominatim
@@ -140,7 +142,7 @@ Camera is requested together with `ACCESS_COARSE_LOCATION` **and** `ACCESS_FINE_
 4. Record persisted to DataStore history (last 20 entries) with the tab's `tabId`; `hasError` flag set on LLM failure (picked up later by recovery, below)
 5. `backgroundJobCount` decremented in `finally`; a toast confirms save or reports file error
 
-`backgroundJobCount` is shown as a badge on the history icon in `CameraScreen`. Auto-close (`MainActivity.onStop` calling `finish()` on screen-off, and the 2-minute inactivity timer emitting `finishEvent`) is gated on `MainViewModel.canAutoClose`: only on the `Camera` screen, with no background job (captures **and** `resubmit` count), no unsent multi-mode photos, and no capture waiting on the context dialog. Finishing clears the ViewModel, which would cancel an in-flight coroutine (losing the photo), drop pending images, or close a note/error the user is reading.
+`backgroundJobCount` is shown as a badge on the history icon in `CameraScreen`. Its setter also drives **`ProcessingService`** (`ProcessingService.update(context, previous, count)`): 0 → 1 starts a foreground service (type `dataSync`, low-importance "Analysing N captures…" notification, partial wake lock with a 30-minute cap, enough for the in-place retries and network waits), later changes only re-post the notification, and 0 (or `onCleared`) stops it. The work itself stays in the ViewModel's coroutines; the service exists so the screen going off no longer costs an in-flight request its network, which was the cause of the "Software caused connection abort" failures. 0 → 1 always comes from a user action (shutter, Send, resubmit, or recovery in `onStart`), so the app is in the foreground as Android 12+ requires for starting a foreground service; a refused start is caught, and the work then runs unprotected, as before 1.8. `POST_NOTIFICATIONS` (Android 13+) is requested with camera and location on first launch. Without it the service still runs, but its notification is hidden. Auto-close (`MainActivity.onStop` calling `finish()` on screen-off, and the 2-minute inactivity timer emitting `finishEvent`) is gated on `MainViewModel.canAutoClose`: only on the `Camera` screen, with no background job (captures **and** `resubmit` count), no unsent multi-mode photos, and no capture waiting on the context dialog. Finishing clears the ViewModel, which would cancel an in-flight coroutine (losing the photo), drop pending images, or close a note/error the user is reading.
 
 **Resubmit** (`MainViewModel.resubmit`, from the capture detail screen) reloads the capture's images from its `_resources` folder: `image.jpg` for a single capture, otherwise every `image-N.jpg` in numeric order. One image goes through `processAndSaveSingleImage`; several go through `processAndSaveMultipleImages`, the same helper `onSendMultiImages` uses, so a multi-image capture is resubmitted as one multi-image request. Before this, resubmit looked only for `image.jpg` and failed with "Image not found" on any multi-image capture. Resubmit reads the old note's frontmatter (`readFrontmatter`): it sends the same `context:` again and uses the stored `latitude`/`longitude` (where the photo was taken), falling back to the phone's current position only for notes saved without coordinates.
 
@@ -176,6 +178,9 @@ Two older layouts are migrated on read and their keys removed on the next save: 
 | `ACCESS_FINE_LOCATION` | GPS coordinates for note frontmatter |
 | `ACCESS_COARSE_LOCATION` | Fallback location |
 | `VIBRATE` | Haptic shutter feedback on capture |
+| `FOREGROUND_SERVICE`, `FOREGROUND_SERVICE_DATA_SYNC` | `ProcessingService` while captures are processed |
+| `POST_NOTIFICATIONS` | Its "Analysing…" notification (Android 13+) |
+| `WAKE_LOCK` | Keeps the CPU awake while the screen is off during processing |
 
 ## Key Dependencies
 

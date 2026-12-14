@@ -204,6 +204,12 @@ fun CameraScreen(
                 add(Manifest.permission.ACCESS_COARSE_LOCATION)
                 add(Manifest.permission.ACCESS_FINE_LOCATION)
             }
+            // For ProcessingService's notification; the service runs either way, but without
+            // this the user cannot see that captures are still being processed.
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
+                ContextCompat.checkSelfPermission(context, Manifest.permission.POST_NOTIFICATIONS)
+                    != PackageManager.PERMISSION_GRANTED
+            ) add(Manifest.permission.POST_NOTIFICATIONS)
         }
         if (needed.isNotEmpty()) permissionLauncher.launch(needed.toTypedArray())
     }
