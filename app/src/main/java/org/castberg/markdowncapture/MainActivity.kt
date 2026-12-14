@@ -19,6 +19,8 @@ class MainActivity : ComponentActivity() {
     override fun onStart() {
         super.onStart()
         viewModel.startInactivityTimer()
+        // Captures that failed while the screen was off get another go now.
+        viewModel.recoverFailedCaptures()
     }
 
     override fun onStop() {

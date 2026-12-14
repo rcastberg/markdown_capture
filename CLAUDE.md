@@ -19,7 +19,7 @@ MainActivity
 
 **Screens** (sealed class `MainViewModel.Screen`):
 - `Camera` — live camera preview, capture button, zoom/lens controls, filled tab row (one tab per configured `TabConfig`)
-- `Settings` — provider API keys (multi-provider), add/remove/rename tabs with per-tab model/prompt/token config, general
+- `Settings` — provider API keys (multi-provider), add/remove/rename tabs with per-tab model/prompt/token config, general (default tab, multi-image capture by default, output folder, JPEG quality)
 - `Processing` — progress indicator (used only for `resubmit`; normal captures run in background)
 - `ViewCapture` — rendered markdown view of a saved capture record (inline images, share as MD/PDF)
 - `Error` — shows file errors with retry/retake options (only from `resubmit`)
@@ -137,7 +137,7 @@ Camera is requested together with `ACCESS_COARSE_LOCATION` **and** `ACCESS_FINE_
    - `getLastKnownLocation()` → GPS coordinates
    - `reverseGeocode()` → human-readable address via Nominatim
    - `saveFiles()` → picks a unique base name via `uniqueBaseName()` (`-2`, `-3`, … suffix if `{date}-{name}.md` or its `_resources` folder already exists — SAF would otherwise silently create `name (1).md` pointing at the wrong resources), then writes image + OCR extracted images + markdown with YAML frontmatter (always runs, even on LLM error)
-4. Record persisted to DataStore history (last 20 entries); `hasError` flag set on LLM failure
+4. Record persisted to DataStore history (last 20 entries) with the tab's `tabId`; `hasError` flag set on LLM failure (picked up later by recovery, below)
 5. `backgroundJobCount` decremented in `finally`; a toast confirms save or reports file error
 
 `backgroundJobCount` is shown as a badge on the history icon in `CameraScreen`. Auto-close (`MainActivity.onStop` calling `finish()` on screen-off, and the 2-minute inactivity timer emitting `finishEvent`) is gated on `MainViewModel.canAutoClose`: only on the `Camera` screen, with no background job (captures **and** `resubmit` count), no unsent multi-mode photos, and no capture waiting on the context dialog. Finishing clears the ViewModel, which would cancel an in-flight coroutine (losing the photo), drop pending images, or close a note/error the user is reading.
@@ -145,6 +145,10 @@ Camera is requested together with `ACCESS_COARSE_LOCATION` **and** `ACCESS_FINE_
 **Resubmit** (`MainViewModel.resubmit`, from the capture detail screen) reloads the capture's images from its `_resources` folder: `image.jpg` for a single capture, otherwise every `image-N.jpg` in numeric order. One image goes through `processAndSaveSingleImage`; several go through `processAndSaveMultipleImages`, the same helper `onSendMultiImages` uses, so a multi-image capture is resubmitted as one multi-image request. Before this, resubmit looked only for `image.jpg` and failed with "Image not found" on any multi-image capture. Resubmit reads the old note's frontmatter (`readFrontmatter`): it sends the same `context:` again and uses the stored `latitude`/`longitude` (where the photo was taken), falling back to the phone's current position only for notes saved without coordinates.
 
 **Resubmit and replace** (the "Replace original note" switch in the resubmit sheet, `resubmit(…, replace = true)`): the new note takes the old one's place, keeping its date prefix and history position (`SettingsRepository.replaceRecord`), and the app then opens the new note. Order matters so a failure never loses the original: the LLM runs first; `SaveOptions.beforeSave` then throws if the analysis failed (original untouched) or renames the original `.md` and `_resources` folder to `<base>.replacing` (`moveAside`), freeing the name; the new files are written; only then is the moved original deleted (`deleteMoved`). Any exception after the move renames it back (`restoreMoved`).
+
+**Recovery of failed captures** (`MainViewModel.recoverFailedCaptures`, called from every `MainActivity.onStart`): the usual failure is "Software caused connection abort". The OS drops the socket while the screen is off, and a background capture keeps the app alive but not its network. So the next time the app is opened or the screen comes back on, each history record with `hasError` is silently resubmitted-and-replaced with the tab it was taken with (`CaptureRecord.tabId`), through the same `resubmitRecord` core as the manual resubmit, and a "Recovered: …" toast is shown. It runs only when `ConnectivityManager` reports a validated internet connection, so an offline start uses up no attempt (`ACCESS_NETWORK_STATE`). It does not run for a record being resubmitted (`inFlightRecordIds`) or open in `ViewCapture`, or for one saved to another output folder. Each failed retry increments `CaptureRecord.recoveryAttempts`; after `MAX_RECOVERY_ATTEMPTS` (3) the record stays failed for a manual resubmit. Records from before 1.7 have no `tabId`: they are matched by their note's `model:` frontmatter and marked exhausted if no tab uses that model. Only the last 20 history entries are seen, so older failures need a manual resubmit (or the Obsidian plugin). A failed analysis is named `capture-failed-HHmmss`, not a slug of the error text (`fallbackFilename(markdown, hasError)`). Captures now take the tab index when the capture starts, not when the coroutine reads `activeTabIndex`.
+
+**Obsidian plugin (`obsidian-plugin/`)**: a TypeScript port of resubmit (and resubmit-and-replace), so it can run from Obsidian: the `Resubmit capture` command or the file-menu entry on any note that has `_resources/<name>/image*.jpg`. `src/llm.ts` copies `LlmClient` (prompts, `FILENAME_LINE_INSTRUCTION`, `withUserContext`, OCR, `extractFilename`). **When you change a prompt or that wording in `LlmClient.kt`, change `llm.ts` too.** The plugin has its own keys and tabs in its `data.json`, because it cannot read the app's DataStore. It differs from the app in a few ways: a failed analysis writes nothing; the original goes to the trash, not deleted; place and address are copied from the old frontmatter. Build: `npm install --include=dev && npm run build` (Utgard has `NODE_ENV=production`), then copy `main.js` and `manifest.json` to `~/RenesVault/.obsidian/plugins/markdown-capture-resubmit/`. See `obsidian-plugin/README.md`.
 
 **File layout on disk:**
 - `{output_folder}/{date}-{name}.md`
@@ -155,7 +159,7 @@ Camera is requested together with `ACCESS_COARSE_LOCATION` **and** `ACCESS_FINE_
 ## Persistence
 
 **DataStore Preferences** keys (`SettingsRepository.kt`):
-`credentials` (JSON array of `ProviderCredential`), `tabs` (JSON array of `TabConfig`), `default_tab`, `output_folder_uri`, `image_quality`, `history` (JSON array)
+`credentials` (JSON array of `ProviderCredential`), `tabs` (JSON array of `TabConfig`), `default_tab`, `output_folder_uri`, `image_quality`, `multi_capture_default` (`AppSettings.multiCaptureDefault`: the ViewModel's `init` sets `isMultiMode` from it, so the app starts in multi-image mode; the toolbar toggle still switches it per session), `history` (JSON array)
 
 Two older layouts are migrated on read and their keys removed on the next save: the flat keys (`provider_name`, `api_key`, `high_effort_model`, …) from very old installs, and the fixed 3-tab keys (`capture_tab`, `detail_tab`, `transcribe_tab`).
 
@@ -168,6 +172,7 @@ Two older layouts are migrated on read and their keys removed on the next save: 
 |-----------|-----|
 | `CAMERA` | Camera capture |
 | `INTERNET` | LLM API calls + Nominatim geocoding |
+| `ACCESS_NETWORK_STATE` | Recovery of failed captures waits for a validated connection |
 | `ACCESS_FINE_LOCATION` | GPS coordinates for note frontmatter |
 | `ACCESS_COARSE_LOCATION` | Fallback location |
 | `VIBRATE` | Haptic shutter feedback on capture |

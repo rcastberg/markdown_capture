@@ -27,5 +27,7 @@ data class AppSettings(
     val tabs: List<TabConfig> = DEFAULT_TABS,
     val defaultTab: Int = 0,
     val outputFolderUri: String = "",
-    val imageQuality: Int = 85
+    val imageQuality: Int = 85,
+    /** Start the app with multi-image mode switched on. */
+    val multiCaptureDefault: Boolean = false
 )

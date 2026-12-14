@@ -50,6 +50,7 @@ fun SettingsScreen(
     var defaultTab      by remember(settings.defaultTab)          { mutableStateOf(settings.defaultTab) }
     var outputFolderUri by remember(settings.outputFolderUri)     { mutableStateOf(settings.outputFolderUri) }
     var imageQuality    by remember(settings.imageQuality)        { mutableStateOf(settings.imageQuality.toFloat()) }
+    var multiCaptureDefault by remember(settings.multiCaptureDefault) { mutableStateOf(settings.multiCaptureDefault) }
 
     var showAddProvider by remember { mutableStateOf(false) }
 
@@ -58,7 +59,8 @@ fun SettingsScreen(
         tabs                 = tabs,
         defaultTab           = defaultTab,
         outputFolderUri      = outputFolderUri,
-        imageQuality         = imageQuality.toInt()
+        imageQuality         = imageQuality.toInt(),
+        multiCaptureDefault  = multiCaptureDefault
     )
 
     BackHandler { onSave(buildSettings()); onNavigateBack() }
@@ -178,6 +180,22 @@ fun SettingsScreen(
                         label    = { Text(tab.name) }
                     )
                 }
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text("Multi-image capture by default", style = MaterialTheme.typography.bodyMedium)
+                    Text(
+                        "Start with multi-image mode on; photos queue until you tap Send",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                Switch(checked = multiCaptureDefault, onCheckedChange = { multiCaptureDefault = it })
             }
 
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {

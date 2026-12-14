@@ -1,0 +1,9 @@
+{
+	"id": "markdown-capture-resubmit",
+	"name": "Markdown Capture Resubmit",
+	"version": "0.1.0",
+	"minAppVersion": "1.4.0",
+	"description": "Re-analyse a Markdown Capture note's photos with another prompt/model, as the Android app's resubmit does.",
+	"author": "Rene Castberg",
+	"isDesktopOnly": false
+}

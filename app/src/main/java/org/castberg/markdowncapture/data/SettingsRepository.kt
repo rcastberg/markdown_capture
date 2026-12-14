@@ -20,6 +20,7 @@ class SettingsRepository(private val context: Context) {
         val OUTPUT_FOLDER_URI  = stringPreferencesKey("output_folder_uri")
         val IMAGE_QUALITY      = intPreferencesKey("image_quality")
         val HISTORY            = stringPreferencesKey("history")
+        val MULTI_CAPTURE_DEFAULT = booleanPreferencesKey("multi_capture_default")
 
         // Legacy flat keys (very old installs)
         val L_PROVIDER_NAME      = stringPreferencesKey("provider_name")
@@ -170,7 +171,8 @@ class SettingsRepository(private val context: Context) {
                 tabs                 = tabsFromJson(prefs[Keys.TABS] ?: ""),
                 defaultTab           = prefs[Keys.DEFAULT_TAB]       ?: 0,
                 outputFolderUri      = prefs[Keys.OUTPUT_FOLDER_URI] ?: "",
-                imageQuality         = prefs[Keys.IMAGE_QUALITY]     ?: 85
+                imageQuality         = prefs[Keys.IMAGE_QUALITY]     ?: 85,
+                multiCaptureDefault  = prefs[Keys.MULTI_CAPTURE_DEFAULT] ?: false
             )
         }
     }
@@ -191,6 +193,7 @@ class SettingsRepository(private val context: Context) {
             prefs[Keys.DEFAULT_TAB]       = settings.defaultTab
             prefs[Keys.OUTPUT_FOLDER_URI] = settings.outputFolderUri
             prefs[Keys.IMAGE_QUALITY]     = settings.imageQuality
+            prefs[Keys.MULTI_CAPTURE_DEFAULT] = settings.multiCaptureDefault
             // Remove all old keys after migration
             prefs.remove(Keys.OLD_CAPTURE_TAB)
             prefs.remove(Keys.OLD_DETAIL_TAB)

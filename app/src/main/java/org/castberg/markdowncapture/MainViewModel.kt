@@ -9,6 +9,8 @@ import android.graphics.BitmapFactory
 import android.graphics.Matrix
 import android.location.LocationManager
 import android.media.ExifInterface
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
 import android.net.Uri
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -59,6 +61,9 @@ private class SaveOptions(
 
 /** The original note and resources folder, renamed out of the way during a replace. */
 private class MovedNote(val baseName: String, val md: DocumentFile?, val resources: DocumentFile?)
+
+/** Automatic retries per failed capture before it is left for a manual resubmit. */
+private const val MAX_RECOVERY_ATTEMPTS = 3
 
 private data class LocationData(
     val latitude: Double,
@@ -188,6 +193,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch {
             val s = settingsRepo.settings.first()
             activeTabIndex = s.defaultTab.coerceIn(0, (s.tabs.size - 1).coerceAtLeast(0))
+            isMultiMode = s.multiCaptureDefault
         }
     }
 
@@ -241,6 +247,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         lastImageBytes = bytes
         screen = Screen.Camera
         val location = getLastKnownLocation()
+        val tabIndex = activeTabIndex   // the tab at capture time, even if the user swipes on
         backgroundJobCount++
         viewModelScope.launch {
             try {
@@ -248,7 +255,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                 val corrected = fixImageOrientation(bytes, s.imageQuality)
                 lastImageBytes = corrected
 
-                val (baseName, markdown, hasError) = processAndSaveSingleImage(corrected, activeTabIndex, s, location, SaveOptions(userContext))
+                val (baseName, markdown, hasError) = processAndSaveSingleImage(corrected, tabIndex, s, location, SaveOptions(userContext))
 
                 settingsRepo.addRecord(CaptureRecord(
                     id        = System.currentTimeMillis().toString(),
@@ -256,7 +263,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     markdown  = markdown,
                     timestamp = System.currentTimeMillis(),
                     folderUri = s.outputFolderUri,
-                    hasError  = hasError
+                    hasError  = hasError,
+                    tabId     = tabAt(s, tabIndex).id
                 ))
 
                 saveMessage = if (hasError) "Saved with errors: $baseName" else "Saved: $baseName"
@@ -287,13 +295,14 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         _pendingImages.clear()
         pendingImageCount = 0
         val location = getLastKnownLocation()
+        val tabIndex = activeTabIndex
         backgroundJobCount++
         viewModelScope.launch {
             try {
                 val s = settings.value
                 val corrected = images.map { fixImageOrientation(it, s.imageQuality) }
 
-                val (baseName, markdown, hasError) = processAndSaveMultipleImages(corrected, activeTabIndex, s, location, SaveOptions(userContext))
+                val (baseName, markdown, hasError) = processAndSaveMultipleImages(corrected, tabIndex, s, location, SaveOptions(userContext))
 
                 settingsRepo.addRecord(CaptureRecord(
                     id        = System.currentTimeMillis().toString(),
@@ -301,7 +310,8 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
                     markdown  = markdown,
                     timestamp = System.currentTimeMillis(),
                     folderUri = s.outputFolderUri,
-                    hasError  = hasError
+                    hasError  = hasError,
+                    tabId     = tabAt(s, tabIndex).id
                 ))
 
                 saveMessage = if (hasError) "Saved with errors: $baseName" else "Saved: $baseName"
@@ -326,89 +336,176 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         cancelInactivityTimer()
         val currentLocation = getLastKnownLocation()
         backgroundJobCount++
+        inFlightRecordIds += record.id
         viewModelScope.launch {
             runCatching {
-                val context: Context = getApplication()
-                val s = settings.value
                 screen = Screen.Processing("Loading image…")
-
-                val folder = withContext(Dispatchers.IO) {
-                    DocumentFile.fromTreeUri(context, Uri.parse(record.folderUri))
-                } ?: error("Cannot access folder")
-                val noteDir = folder.findFile("_resources")?.findFile(record.baseName)
-                    ?: error("Resources folder not found")
-                // Single captures save "image.jpg"; multi-image captures save
-                // "image-1.jpg", "image-2.jpg", … (see saveFiles / saveMultipleFiles).
-                val imageFiles = noteDir.findFile("image.jpg")?.let { listOf(it) }
-                    ?: noteDir.listFiles()
-                        .mapNotNull { f -> MULTI_IMAGE_NAME.matchEntire(f.name ?: "")?.let { it.groupValues[1].toInt() to f } }
-                        .sortedBy { it.first }
-                        .map { it.second }
-                if (imageFiles.isEmpty()) error("Image not found")
-                val frontmatter = withContext(Dispatchers.IO) { readFrontmatter(folder, record.baseName) }
-                val userContext = frontmatter["context"].orEmpty()
-                // Where the photo was taken, not where the phone is now; fall back to the
-                // current position only for notes saved without coordinates.
-                val location = storedLocation(frontmatter) ?: currentLocation
-                val images = withContext(Dispatchers.IO) {
-                    imageFiles.map { file ->
-                        context.contentResolver.openInputStream(file.uri)?.use { it.readBytes() }
-                            ?: error("Cannot read ${file.name}")
-                    }
+                val newRecord = resubmitRecord(record, tabIndex, replace, currentLocation) { step ->
+                    screen = Screen.Processing(step)
                 }
-
-                screen = Screen.Processing(if (images.size > 1) "Analyzing ${images.size} images…" else "Analyzing image…")
-                val corrected = images.map { fixImageOrientation(it, s.imageQuality) }
-                lastImageBytes = corrected.first()
-
-                val onProgress = { step: String -> screen = Screen.Processing(step) }
-                var moved: MovedNote? = null
-                val opts = SaveOptions(
-                    userContext = userContext,
-                    datePrefix  = if (replace) DATE_PREFIX.find(record.baseName)?.value else null,
-                    beforeSave  = { analysisFailed ->
-                        if (replace) {
-                            if (analysisFailed) error("Analysis failed; the original note was kept")
-                            moved = withContext(Dispatchers.IO) { moveAside(folder, record.baseName) }
-                        }
-                    }
-                )
-                val (baseName, markdown, hasError) = try {
-                    if (corrected.size == 1) {
-                        processAndSaveSingleImage(corrected.first(), tabIndex, s, location, opts, onProgress)
-                    } else {
-                        processAndSaveMultipleImages(corrected, tabIndex, s, location, opts, onProgress)
-                    }
-                } catch (e: Exception) {
-                    moved?.let { withContext(Dispatchers.IO) { restoreMoved(it) } }
-                    throw e
-                }
-                moved?.let { withContext(Dispatchers.IO) { deleteMoved(it) } }
-
-                val newRecord = CaptureRecord(
-                    id        = System.currentTimeMillis().toString(),
-                    baseName  = baseName,
-                    markdown  = markdown,
-                    timestamp = if (replace) record.timestamp else System.currentTimeMillis(),
-                    folderUri = s.outputFolderUri,
-                    hasError  = hasError
-                )
-                if (replace) settingsRepo.replaceRecord(record.id, newRecord)
-                else settingsRepo.addRecord(newRecord)
-
                 if (replace) {
-                    saveMessage = "Replaced: $baseName"
+                    saveMessage = "Replaced: ${newRecord.baseName}"
                     screen = Screen.ViewCapture(newRecord)
                 } else {
-                    saveMessage = if (hasError) "Saved with errors: $baseName" else "Saved: $baseName"
+                    saveMessage = if (newRecord.hasError) "Saved with errors: ${newRecord.baseName}"
+                                  else "Saved: ${newRecord.baseName}"
                     screen = Screen.Camera
                     startInactivityTimer()
                 }
             }.onFailure { e ->
                 screen = Screen.Error(e.message ?: "Unknown error", lastImageBytes)
             }
+            inFlightRecordIds -= record.id
             backgroundJobCount--
         }
+    }
+
+    /**
+     * The work behind [resubmit], shared with [recoverFailedCaptures]: reloads the record's images
+     * and frontmatter, analyses them with the tab at [tabIndex], saves the new note, and updates
+     * the history. Throws on failure; with [replace] the original is then left as it was.
+     */
+    private suspend fun resubmitRecord(
+        record: CaptureRecord,
+        tabIndex: Int,
+        replace: Boolean,
+        currentLocation: LocationData?,
+        onProgress: (String) -> Unit = {}
+    ): CaptureRecord {
+        val context: Context = getApplication()
+        val s = settings.value
+
+        val folder = withContext(Dispatchers.IO) {
+            DocumentFile.fromTreeUri(context, Uri.parse(record.folderUri))
+        } ?: error("Cannot access folder")
+        val noteDir = folder.findFile("_resources")?.findFile(record.baseName)
+            ?: error("Resources folder not found")
+        // Single captures save "image.jpg"; multi-image captures save
+        // "image-1.jpg", "image-2.jpg", … (see saveFiles / saveMultipleFiles).
+        val imageFiles = noteDir.findFile("image.jpg")?.let { listOf(it) }
+            ?: noteDir.listFiles()
+                .mapNotNull { f -> MULTI_IMAGE_NAME.matchEntire(f.name ?: "")?.let { it.groupValues[1].toInt() to f } }
+                .sortedBy { it.first }
+                .map { it.second }
+        if (imageFiles.isEmpty()) error("Image not found")
+        val frontmatter = withContext(Dispatchers.IO) { readFrontmatter(folder, record.baseName) }
+        val userContext = frontmatter["context"].orEmpty()
+        // Where the photo was taken, not where the phone is now; fall back to the
+        // current position only for notes saved without coordinates.
+        val location = storedLocation(frontmatter) ?: currentLocation
+        val images = withContext(Dispatchers.IO) {
+            imageFiles.map { file ->
+                context.contentResolver.openInputStream(file.uri)?.use { it.readBytes() }
+                    ?: error("Cannot read ${file.name}")
+            }
+        }
+
+        onProgress(if (images.size > 1) "Analyzing ${images.size} images…" else "Analyzing image…")
+        val corrected = images.map { fixImageOrientation(it, s.imageQuality) }
+        lastImageBytes = corrected.first()
+
+        var moved: MovedNote? = null
+        val opts = SaveOptions(
+            userContext = userContext,
+            datePrefix  = if (replace) DATE_PREFIX.find(record.baseName)?.value else null,
+            beforeSave  = { analysisFailed ->
+                if (replace) {
+                    if (analysisFailed) error("Analysis failed; the original note was kept")
+                    moved = withContext(Dispatchers.IO) { moveAside(folder, record.baseName) }
+                }
+            }
+        )
+        val (baseName, markdown, hasError) = try {
+            if (corrected.size == 1) {
+                processAndSaveSingleImage(corrected.first(), tabIndex, s, location, opts, onProgress)
+            } else {
+                processAndSaveMultipleImages(corrected, tabIndex, s, location, opts, onProgress)
+            }
+        } catch (e: Exception) {
+            moved?.let { withContext(Dispatchers.IO) { restoreMoved(it) } }
+            throw e
+        }
+        moved?.let { withContext(Dispatchers.IO) { deleteMoved(it) } }
+
+        val newRecord = CaptureRecord(
+            id        = System.currentTimeMillis().toString(),
+            baseName  = baseName,
+            markdown  = markdown,
+            timestamp = if (replace) record.timestamp else System.currentTimeMillis(),
+            folderUri = s.outputFolderUri,
+            hasError  = hasError,
+            tabId     = tabAt(s, tabIndex).id
+        )
+        if (replace) settingsRepo.replaceRecord(record.id, newRecord)
+        else settingsRepo.addRecord(newRecord)
+        return newRecord
+    }
+
+    // ── Recovery of failed captures ───────────────────────────────────────────
+
+    /** History entries a resubmit or recovery is working on right now. */
+    private val inFlightRecordIds = mutableSetOf<String>()
+    private var recoveryJob: Job? = null
+
+    /**
+     * Re-runs captures whose analysis failed, silently, as a resubmit-and-replace with the tab
+     * they were taken with. Called on every [MainActivity.onStart]: the usual failure is a
+     * connection the OS dropped while the screen was off ("Software caused connection abort"),
+     * so the next time the app is opened or the screen comes back on is the time to retry.
+     *
+     * Only with a validated internet connection, so an offline start does not burn an attempt.
+     * Each record gets [MAX_RECOVERY_ATTEMPTS]; after that it stays failed for a manual resubmit.
+     * Records saved before 1.7 carry no tab id: they are matched by the `model:` frontmatter
+     * and skipped when no tab uses that model.
+     */
+    fun recoverFailedCaptures() {
+        if (recoveryJob?.isActive == true) return
+        recoveryJob = viewModelScope.launch {
+            val s = settingsRepo.settings.first()
+            val failed = settingsRepo.history.first().filter {
+                it.hasError && it.recoveryAttempts < MAX_RECOVERY_ATTEMPTS &&
+                    it.folderUri == s.outputFolderUri
+            }
+            for (record in failed) {
+                if (!hasInternet()) return@launch
+                // Not one the user is resubmitting or has open: replacing it would pull the
+                // note out from under them.
+                if (record.id in inFlightRecordIds ||
+                    (screen as? Screen.ViewCapture)?.record?.id == record.id) continue
+                val tabIndex = withContext(Dispatchers.IO) { recoveryTabIndex(record, s) }
+                if (tabIndex == null) {
+                    settingsRepo.replaceRecord(record.id, record.copy(recoveryAttempts = MAX_RECOVERY_ATTEMPTS))
+                    continue
+                }
+                backgroundJobCount++
+                inFlightRecordIds += record.id
+                try {
+                    val newRecord = resubmitRecord(record, tabIndex, replace = true, currentLocation = null)
+                    saveMessage = "Recovered: ${newRecord.baseName}"
+                } catch (e: Exception) {
+                    settingsRepo.replaceRecord(record.id, record.copy(recoveryAttempts = record.recoveryAttempts + 1))
+                } finally {
+                    inFlightRecordIds -= record.id
+                    backgroundJobCount--
+                }
+            }
+        }
+    }
+
+    private fun recoveryTabIndex(record: CaptureRecord, s: AppSettings): Int? {
+        if (record.tabId.isNotBlank()) {
+            return s.tabs.indexOfFirst { it.id == record.tabId }.takeIf { it >= 0 }
+        }
+        val folder = DocumentFile.fromTreeUri(getApplication(), Uri.parse(record.folderUri)) ?: return null
+        val model = readFrontmatter(folder, record.baseName)["model"] ?: return null
+        return s.tabs.indexOfFirst { !it.noLlm && it.model == model }.takeIf { it >= 0 }
+    }
+
+    private fun hasInternet(): Boolean {
+        val cm = getApplication<Application>().getSystemService(ConnectivityManager::class.java)
+        val caps = cm.getNetworkCapabilities(cm.activeNetwork) ?: return false
+        return caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET) &&
+               caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_VALIDATED)
     }
 
     // ── Common single-image processing ────────────────────────────────────────
@@ -457,7 +554,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
 
         onProgress("Naming document…")
-        val filename = extractedFilename ?: fallbackFilename(markdown)
+        val filename = extractedFilename ?: fallbackFilename(markdown, hasError)
 
         opts.beforeSave(hasError)
         onProgress("Saving…")
@@ -517,7 +614,7 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
             hasError = true
         }
 
-        val filename = extractedFilename ?: fallbackFilename(markdown)
+        val filename = extractedFilename ?: fallbackFilename(markdown, hasError)
 
         opts.beforeSave(hasError)
         onProgress("Saving…")
@@ -530,7 +627,9 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     /** Used when the model didn't include a "FILENAME:" line (e.g. Mistral OCR, which
      *  takes no custom instructions, or a model that ignored the request). */
-    private fun fallbackFilename(markdown: String): String {
+    private fun fallbackFilename(markdown: String, hasError: Boolean): String {
+        // A failed analysis's "heading" is the error text ("analysis-failed-software-caused-…").
+        if (hasError) return "capture-failed-" + LocalTime.now().format(DateTimeFormatter.ofPattern("HHmmss"))
         val heading = markdown.lineSequence()
             .firstOrNull { it.isNotBlank() }
             ?.trimStart('#', ' ')
